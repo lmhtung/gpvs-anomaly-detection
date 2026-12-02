@@ -329,7 +329,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--config', type=Path, default=ROOT / 'mmd_onset/config.yaml')
     parser.add_argument('--data-dir', type=Path, help='Override data_dir from the MMD config')
-    parser.add_argument('--onset-run', type=Path, default=ROOT / 'output/mmd_onset/gpvs_13ch')
+    parser.add_argument('--onset-run', type=Path, default=ROOT / 'outputs/mmd_onset/gpvs_13ch_no_warmup')
     parser.add_argument('--output-root', type=Path, default=ROOT / 'leakage/results/G')  # entry scripts override this
     parser.add_argument('--run-name', default='gpvs_g')
     parser.add_argument('--sections', nargs='+', choices=['sensitivity', 'prefix', 'calibration'],

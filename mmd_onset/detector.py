@@ -191,12 +191,16 @@ def profiles(recording, frames, windows, values, transforms, config, metric='gau
     return output, valid
 
 
+def _search_window(recording, frames, config):
+    """Boolean mask of candidate splits inside the configured search window."""
+    times = frames.split_elapsed.to_numpy(float)
+    return ((times >= config['onset']['search_start_seconds'])
+            & (times <= recording.elapsed[-1] - config['onset']['search_end_margin_seconds']))
+
+
 def aggregate(recording, frames, raw, valid, reference_max, config, prefix=''):
     """Geometric mean over admissible contexts per channel, then max over channels."""
-    times = frames.split_elapsed.to_numpy(float)
-    eligible = ((valid.sum(axis=1) >= config['min_scales'])
-                & (times >= config['onset']['search_start_seconds'])
-                & (times <= recording.elapsed[-1] - config['onset']['search_end_margin_seconds']))
+    eligible = (valid.sum(axis=1) >= config['min_scales']) & _search_window(recording, frames, config)
     columns, channel_scores = {}, []
     for channel in raw:
         ratios = raw[channel] / np.maximum(reference_max[channel], config['mmd_floor'])
@@ -216,14 +220,13 @@ def aggregate(recording, frames, raw, valid, reference_max, config, prefix=''):
     return columns
 
 
-def _reference_max(raw, valid, config, name):
-    """Per-channel F0 maximum of every context (each context must exist on F0)."""
-    result = {}
-    for channel in raw:
-        if not valid.any(axis=0).all():
-            raise ValueError(f'{name}: F0 lacks support for a context; reduce contexts')
-        result[channel] = np.array([raw[channel][valid[:, j], j].max() for j in range(valid.shape[1])])
-    return result
+def _reference_max(recording, frames, raw, valid, config, name):
+    """Per-channel F0 maximum of every context inside the search window."""
+    in_window = valid & _search_window(recording, frames, config)[:, None]
+    if not in_window.any(axis=0).all():
+        raise ValueError(f'{name}: F0 lacks support for a context; reduce contexts')
+    return {channel: np.array([raw[channel][in_window[:, j], j].max() for j in range(in_window.shape[1])])
+            for channel in raw}
 
 
 def _peak(columns, prefix=''):
@@ -356,7 +359,7 @@ def fit(reference, config):
     multiplier, minimum = config['threshold_multiplier'], config['min_threshold']
 
     raw, valid = profiles(reference, frames, windows, values, transforms, config)
-    reference_max = _reference_max(raw, valid, config, reference.name)
+    reference_max = _reference_max(reference, frames, raw, valid, config, reference.name)
     columns = aggregate(reference, frames, raw, valid, reference_max, config)
     peak = _peak(columns)
     threshold = multiplier * max(peak, minimum, holdout['long'])
@@ -365,7 +368,7 @@ def fit(reference, config):
 
     cfg = short_config(config)
     raw, valid = profiles(reference, frames, windows, values, transforms, cfg, metric='energy')
-    short_max = _reference_max(raw, valid, cfg, reference.name)
+    short_max = _reference_max(reference, frames, raw, valid, cfg, reference.name)
     columns.update(aggregate(reference, frames, raw, valid, short_max, cfg, 'short_'))
     short_peak = _peak(columns, 'short_')
     short_threshold = multiplier * max(short_peak, minimum, holdout['short'])

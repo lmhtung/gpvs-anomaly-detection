@@ -26,14 +26,15 @@ def _context_config(config):
 
 def _columns(recording, frames, windows, x, band, reference_max, config):
     """Raw joint MMD², per-context ratios and the geometric-mean score."""
-    from .detector import aggregate, profiles
+    from .detector import _search_window, aggregate, profiles
     cfg = _context_config(config)
     transform = {'joint': {'center': np.zeros(x.shape[1]), 'scale': np.ones(x.shape[1]), 'bandwidth': band}}
     raw, valid = profiles(recording, frames, windows, {'joint': x}, transform, cfg)
     if reference_max is None:  # fitting on F0
-        if not valid.any(axis=0).all():
+        in_window = valid & _search_window(recording, frames, cfg)[:, None]
+        if not in_window.any(axis=0).all():
             raise ValueError('F0 lacks support for a joint context; reduce joint contexts')
-        reference_max = np.array([raw['joint'][valid[:, j], j].max() for j in range(valid.shape[1])])
+        reference_max = np.array([raw['joint'][in_window[:, j], j].max() for j in range(in_window.shape[1])])
     columns = aggregate(recording, frames, raw, valid, {'joint': reference_max}, cfg, 'joint_')
     # The single "channel" is the joint vector: keep one score column.
     for key in [k for k in columns if k.startswith('joint_score_') or k.startswith('joint_joint__')]:

@@ -38,7 +38,8 @@ def read_recording(path, cfg):
     values = frame[VARIABLES].to_numpy(dtype=np.float64)
     dt = np.diff(times)
     period = 1 / cfg['sample_rate_hz']
-    if (dt <= 0).any() or abs(np.median(dt) / period - 1) > .01 or not np.isfinite(values).all():
+    if (len(times) < 2 or (dt <= 0).any() or abs(np.median(dt) / period - 1) > .01
+            or not np.isfinite(times).all() or not np.isfinite(values).all()):
         raise ValueError(f'{path}: require finite data and increasing 10 kHz timestamps')
     segments = np.r_[0, np.cumsum(dt > 2 * period)].astype(np.int64)
     return Recording(path.stem, values, times, segments)
@@ -49,6 +50,8 @@ def crop(rec, start, end=None):
     keep = rec.times >= start
     if end is not None:
         keep &= rec.times < end
+    if not keep.any():
+        raise ValueError(f'{rec.name}: empty crop for start={start}, end={end}')
     times, segments = rec.times[keep], rec.segments[keep]
     return Recording(rec.name, rec.values[keep], times - times[0], segments - segments[0])
 
@@ -71,16 +74,19 @@ def bandwidth(x, max_points, floor):
     return max(base, floor)
 
 
-def gaussian_kernel(x, base, factors):
-    distances = squared_distances(x)
+def gaussian_kernel(x, base, factors, distances=None):
+    if distances is None:
+        distances = squared_distances(x)
     kernel = np.zeros_like(distances)
     for factor in factors:
         kernel += np.exp(-distances / (2. * (base * factor) ** 2)) / len(factors)
     return kernel
 
 
-def energy_kernel(x):
-    return -np.sqrt(squared_distances(x))
+def energy_kernel(x, distances=None):
+    if distances is None:
+        distances = squared_distances(x)
+    return -np.sqrt(distances)
 
 
 # ----------------------------------------------------------------------------- descriptors and MMD
@@ -90,10 +96,9 @@ def descriptors(rec, cfg, minimum_time=None):
     width, hop = opts['descriptor_samples'], opts['hop_samples']
     starts = np.arange(0, len(rec.times) - width + 1, hop, dtype=np.int64)
     keep = rec.segments[starts] == rec.segments[starts + width - 1]
-    if minimum_time is None:
-        keep &= rec.times[starts] - rec.times[0] >= cfg['warmup_seconds']
-    else:
-        keep &= rec.times[starts] >= minimum_time
+    elapsed = rec.times - rec.times[0]
+    min_time = cfg['warmup_seconds'] if minimum_time is None else minimum_time
+    keep &= elapsed[starts] >= min_time
     starts = starts[keep]
     if not len(starts):
         raise ValueError(f'{rec.name}: no complete descriptor windows')
@@ -126,19 +131,80 @@ def _lag_bounds(ends, width, h, lag):
     return a, b, c, d, (ends - lag - h >= starts[0]) & (b - a >= 2) & (d - c >= 2)
 
 
-def _kernel_scores(kernel, bounds):
+def _kernel_integral(kernel):
+    """Build 2D integral image and numerical sanity tolerance for a kernel matrix."""
+    if not np.isfinite(kernel).all():
+        raise ValueError('non-finite kernel matrix')
+    max_abs = float(np.max(np.abs(kernel))) if kernel.size else 0.0
+    tolerance = 1e-8 * max(1.0, max_abs)
+    integral = np.pad(kernel.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    return integral, tolerance
+
+
+def _integral_scores(integral, tolerance, bounds):
     """Exact V-statistic MMD^2 between descriptor index ranges [a,b) and [c,d)."""
     a, b, c, d, valid = bounds
     out = np.zeros(len(valid))
+    if not valid.any():
+        return out
     a, b, c, d = [x[valid] for x in (a, b, c, d)]
-    integral = np.pad(kernel.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
 
     def rect(a, b, c, d):
         return integral[b, d] - integral[a, d] - integral[b, c] + integral[a, c]
     nl, nr = b - a, d - c
-    score = rect(a, b, a, b) / nl ** 2 + rect(c, d, c, d) / nr ** 2 - 2 * rect(a, b, c, d) / (nl * nr)
-    out[valid] = np.maximum(score, 0)
+    score = rect(a, b, a, b) / nl ** 2 + rect(c, d, c, d) / nr ** 2 - 2.0 * rect(a, b, c, d) / (nl * nr)
+    if not np.isfinite(score).all() or np.any(score < -tolerance):
+        raise ValueError(f'invalid MMD^2 score (min={float(np.min(score)):.3e}, tol={tolerance:.3e})')
+    out[valid] = np.maximum(score, 0.0)
     return out
+
+
+def _kernel_scores(kernel, bounds):
+    """Exact V-statistic MMD^2 between descriptor index ranges [a,b) and [c,d)."""
+    integral, tolerance = _kernel_integral(kernel)
+    return _integral_scores(integral, tolerance, bounds)
+
+
+def _all_profiles(rec, ends, desc, seg, bank, cfg, start_seconds):
+    """Single-pass base (91 scores, 7 masks) and lag (39 scores, 3 masks) MMD^2 profiles."""
+    opts = cfg['features']
+    fs, width = cfg['sample_rate_hz'], opts['descriptor_samples']
+    contexts = opts['gaussian_contexts_seconds'] + opts['energy_contexts_seconds']
+    n_gauss = len(opts['gaussian_contexts_seconds'])
+    n_energy = len(opts['energy_contexts_seconds'])
+    n_lag = len(cfg['lags'])
+    elapsed = rec.times - rec.times[0]
+    first_allowed = int(np.searchsorted(elapsed, start_seconds))
+    raw = np.zeros((len(ends), 13 * (n_gauss + n_energy)))
+    masks = np.zeros((len(ends), n_gauss + n_energy), dtype=bool)
+    lraw = np.zeros((len(ends), 13 * n_lag))
+    lmask = np.zeros((len(ends), n_lag), dtype=bool)
+    center, scale, bands = (np.asarray(bank[k]) for k in ('center', 'scale', 'bandwidth'))
+    for segment in np.unique(seg):
+        sel = np.flatnonzero(seg == segment)
+        e = ends[sel]
+        base_bounds = [_bounds(e, width, int(round(h * fs))) for h in contexts]
+        masks[sel] = np.column_stack([bd[-1] for bd in base_bounds])
+        lag_bounds = []
+        for h, lag in cfg['lags']:
+            h_n, lag_n = int(round(h * fs)), int(round(lag * fs))
+            a, b, c, d, valid = _lag_bounds(e, width, h_n, lag_n)
+            lag_bounds.append((a, b, c, d, valid & (e - lag_n - h_n >= first_allowed)))
+        lmask[sel] = np.column_stack([bd[-1] for bd in lag_bounds])
+        for j in range(13):
+            x = (desc[sel, j] - center[j]) / scale[j]
+            distances = squared_distances(x)
+            g_int, g_tol = _kernel_integral(
+                gaussian_kernel(x, bands[j], opts['bandwidth_factors'], distances=distances)
+            )
+            for k in range(n_gauss):
+                raw[sel, j * n_gauss + k] = _integral_scores(g_int, g_tol, base_bounds[k])
+            for k, bd in enumerate(lag_bounds):
+                lraw[sel, j * n_lag + k] = _integral_scores(g_int, g_tol, bd)
+            e_int, e_tol = _kernel_integral(energy_kernel(x, distances=distances))
+            for k in range(n_energy):
+                raw[sel, 13 * n_gauss + j * n_energy + k] = _integral_scores(e_int, e_tol, base_bounds[n_gauss + k])
+    return raw, masks, lraw, lmask
 
 
 def raw_profiles(ends, desc, seg, bank, cfg):
@@ -155,11 +221,15 @@ def raw_profiles(ends, desc, seg, bank, cfg):
         masks[sel] = np.column_stack([b[-1] for b in bounds])
         for j in range(13):
             x = (desc[sel, j] - center[j]) / scale[j]
-            gaussian, energy = gaussian_kernel(x, bands[j], opts['bandwidth_factors']), energy_kernel(x)
+            distances = squared_distances(x)
+            g_int, g_tol = _kernel_integral(
+                gaussian_kernel(x, bands[j], opts['bandwidth_factors'], distances=distances)
+            )
             for k in range(4):
-                raw[sel, j * 4 + k] = _kernel_scores(gaussian, bounds[k])
+                raw[sel, j * 4 + k] = _integral_scores(g_int, g_tol, bounds[k])
+            e_int, e_tol = _kernel_integral(energy_kernel(x, distances=distances))
             for k in range(3):
-                raw[sel, 52 + j * 3 + k] = _kernel_scores(energy, bounds[4 + k])
+                raw[sel, 52 + j * 3 + k] = _integral_scores(e_int, e_tol, bounds[4 + k])
     return raw, masks
 
 
@@ -167,24 +237,28 @@ def lag_raw(rec, bank, cfg, start_seconds):
     """Lagged MMD [n, 39] (column j*3+k) and validity [n, 3]; the older window starts >= start_seconds."""
     ends, desc, seg = descriptors(rec, cfg)
     fs, width = cfg['sample_rate_hz'], cfg['features']['descriptor_samples']
-    first_allowed = int(np.searchsorted(rec.times, start_seconds))
+    n_lag = len(cfg['lags'])
+    elapsed = rec.times - rec.times[0]
+    first_allowed = int(np.searchsorted(elapsed, start_seconds))
     center, scale, bands = (np.asarray(bank[k]) for k in ('center', 'scale', 'bandwidth'))
-    raw = np.zeros((len(ends), 13 * N_LAG))
-    masks = np.zeros((len(ends), N_LAG), dtype=bool)
+    raw = np.zeros((len(ends), 13 * n_lag))
+    masks = np.zeros((len(ends), n_lag), dtype=bool)
     for segment in np.unique(seg):
         sel = np.flatnonzero(seg == segment)
         e = ends[sel]
         bounds = []
         for h, lag in cfg['lags']:
-            h, lag = int(round(h * fs)), int(round(lag * fs))
-            a, b, c, d, valid = _lag_bounds(e, width, h, lag)
-            bounds.append((a, b, c, d, valid & (e - lag - h >= first_allowed)))
+            h_n, lag_n = int(round(h * fs)), int(round(lag * fs))
+            a, b, c, d, valid = _lag_bounds(e, width, h_n, lag_n)
+            bounds.append((a, b, c, d, valid & (e - lag_n - h_n >= first_allowed)))
         masks[sel] = np.column_stack([bd[-1] for bd in bounds])
         for j in range(13):
-            kernel = gaussian_kernel((desc[sel, j] - center[j]) / scale[j], bands[j],
-                                     cfg['features']['bandwidth_factors'])
+            g_int, g_tol = _kernel_integral(
+                gaussian_kernel((desc[sel, j] - center[j]) / scale[j], bands[j],
+                                cfg['features']['bandwidth_factors'])
+            )
             for k, bd in enumerate(bounds):
-                raw[sel, j * N_LAG + k] = _kernel_scores(kernel, bd)
+                raw[sel, j * n_lag + k] = _integral_scores(g_int, g_tol, bd)
     return ends, raw, masks, seg
 
 
@@ -195,11 +269,12 @@ def expanded_masks(masks):
 
 # ----------------------------------------------------------------------------- source-only calibration
 def fit_bank(reference, cfg):
-    """Scales, bandwidths and score maxima from the SOURCE F0 recording, t >= startup_seconds."""
+    """Scales, bandwidths and score maxima from the SOURCE F0 recording, elapsed >= startup_seconds."""
     opts, t0 = cfg['features'], cfg['startup_seconds']
     ends, desc, seg = descriptors(reference, cfg, t0)
     center = np.median(desc, axis=0)
-    amplitude = np.median(np.abs(reference.values[reference.times >= t0]), axis=0)
+    elapsed = reference.times - reference.times[0]
+    amplitude = np.median(np.abs(reference.values[elapsed >= t0]), axis=0)
     floor = np.maximum(opts['relative_floor'] * amplitude,
                        [opts['voltage_floor'] if c in ('Vpv', 'Vdc', 'Vabc') else opts['absolute_floor']
                         for c in VARIABLES])
@@ -207,10 +282,9 @@ def fit_bank(reference, cfg):
     bands = [bandwidth((desc[:, j] - center[j]) / scale[j], opts['max_reference_points'], opts['bandwidth_floor'])
              for j in range(13)]
     bank = dict(reference=reference.name, center=center.tolist(), scale=scale.tolist(), bandwidth=bands)
-    raw, masks = raw_profiles(ends, desc, seg, bank, cfg)
+    raw, masks, lraw, lmask = _all_profiles(reference, ends, desc, seg, bank, cfg, t0)
     valid = expanded_masks(masks)
     bank['maxima'] = np.maximum([raw[valid[:, j], j].max() for j in range(91)], opts['mmd_floor']).tolist()
-    _, lraw, lmask, _ = lag_raw(reference, bank, cfg, t0)  # calibrate the lag channels after start-up too
     lvalid = np.tile(lmask, (1, 13))
     bank['lag_maxima'] = np.maximum([lraw[lvalid[:, c], c].max() for c in range(lraw.shape[1])],
                                     opts['mmd_floor']).tolist()
@@ -219,12 +293,13 @@ def fit_bank(reference, cfg):
 
 # ----------------------------------------------------------------------------- windows and sequences
 def window_metadata(rec, cfg, onset=None):
-    """Evaluation windows (200 samples, stride 200) with centre >= start_seconds.
+    """Evaluation windows (200 samples, stride 200) with elapsed centre >= start_seconds.
     label = 1 from the onset on (None = all normal); near_onset marks |centre - onset| < guard."""
     width = cfg['evaluation_window_samples']
     starts = np.arange(0, len(rec.times) - width + 1, cfg['evaluation_stride_samples'], dtype=np.int64)
     centers, right = starts + width // 2, starts + width - 1
-    keep = (rec.times[centers] >= cfg['start_seconds']) & (rec.segments[starts] == rec.segments[right])
+    elapsed = rec.times - rec.times[0]
+    keep = (elapsed[centers] >= cfg['start_seconds']) & (rec.segments[starts] == rec.segments[right])
     t = rec.times[centers[keep]]
     label = np.zeros(len(t), dtype=np.int64) if onset is None else (t >= onset).astype(np.int64)
     near = np.zeros(len(t), dtype=bool) if onset is None else np.abs(t - onset) < cfg['onset_guard_seconds']
@@ -244,11 +319,9 @@ def _grid(ends, segments, endpoints, length):
 def raw_sequences(rec, bank, cfg, onset=None):
     """Unscaled base [N,98,T] and lag [N,42,T] sequences plus window metadata."""
     ends, desc, seg = descriptors(rec, cfg)
-    raw, masks = raw_profiles(ends, desc, seg, bank, cfg)
+    raw, masks, lraw, lmask = _all_profiles(rec, ends, desc, seg, bank, cfg, cfg['start_seconds'])
     base = np.concatenate([np.log1p(raw / np.asarray(bank['maxima'])), masks], 1).astype(np.float32)
-    lag_ends, lraw, lmask, _ = lag_raw(rec, bank, cfg, cfg['start_seconds'])
     lag = np.concatenate([np.log1p(lraw / np.asarray(bank['lag_maxima'])), lmask], 1).astype(np.float32)
-    assert (lag_ends == ends).all()
     meta = window_metadata(rec, cfg, onset)
     grid, keep = _grid(ends, seg, meta.right_sample_index.to_numpy() + 1, cfg['features']['sequence_length'])
     meta = meta.loc[keep].reset_index(drop=True)

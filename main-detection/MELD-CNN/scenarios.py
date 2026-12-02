@@ -20,9 +20,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--scenario-file', type=Path)
+    parser.add_argument('--device', choices=['cpu', 'cuda'], default=None, help='override config train.device')
     args = parser.parse_args()
     cfg = load_config()
-    device = torch.device(cfg['train']['device'] if torch.cuda.is_available() else 'cpu')
+    requested = args.device or cfg['train']['device']
+    if requested == 'cuda' and not torch.cuda.is_available():
+        print('WARNING: CUDA requested but not available; falling back to cpu', flush=True)
+        requested = 'cpu'
+    device = torch.device(requested)
     output = args.output_dir or Path(cfg['output_dir'])
     pieces = pd.read_csv(args.scenario_file or cfg['scenario_file'])
     cohort_cfg = dict(cfg, start_seconds=0.0)

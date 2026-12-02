@@ -11,6 +11,7 @@ import pytest
 LEAKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LEAKAGE / 'core'))
 sys.path.insert(0, str(LEAKAGE.parent))
+import e_b
 from e_b import CH, feats
 from g import (make_windows, masks, read_onset, split_indices, sensitivity,
                            prefixes, parse_args, run)
@@ -201,3 +202,71 @@ def test_prefix_cli_runs_without_an_onset_directory_and_versions_output(tmp_path
     assert first != second
     assert (first / 'manifest.json').is_file()
     assert (second / 'G_prefix_summary.csv').is_file()
+
+
+def test_default_paths_point_to_data_and_outputs():
+    root = LEAKAGE.parent
+    assert e_b.CSV == root / 'data' / 'CSV_Files'
+    assert e_b.ONSET == root / 'outputs' / 'mmd_onset' / 'gpvs_13ch_no_warmup' / 'onsets'
+    assert parse_args([]).onset_run == root / 'outputs' / 'mmd_onset' / 'gpvs_13ch_no_warmup'
+
+
+def test_e_b_load_handles_zero_onset(tmp_path):
+    csv_dir = tmp_path / 'csv'; csv_dir.mkdir()
+    onset_dir = tmp_path / 'onsets'; onset_dir.mkdir()
+    dt = 1e-4
+    t = np.arange(12000) * dt  # 0.0 .. 1.1999 s
+    frame = pd.DataFrame({'Time': t, **{c: np.full(len(t), 2.0) for c in CH}})
+    for mode in 'LM':
+        frame.to_csv(csv_dir / f'F0{mode}.csv', index=False)
+        frame.to_csv(csv_dir / f'F1{mode}.csv', index=False)
+        pd.DataFrame([{'Time': 0.0}]).to_csv(onset_dir / f'F1{mode}.csv', index=False)
+
+    orig_csv, orig_onset, orig_recs = e_b.CSV, e_b.ONSET, e_b.RECS
+    try:
+        e_b.CSV, e_b.ONSET, e_b.RECS = csv_dir, onset_dir, [0, 1]
+        data = e_b.load()
+    finally:
+        e_b.CSV, e_b.ONSET, e_b.RECS = orig_csv, orig_onset, orig_recs
+
+    for mode in 'LM':
+        assert data[mode][1]['onset'] == 0.0
+        assert len(data[mode][1]['pre']) == 0
+        # t >= 0.0 + POST_BUF (0.2) has 10000 samples -> 10 windows (not 0 due to falsy 0.0)
+        assert len(data[mode][1]['post']) == 10
+
+
+def test_e_b_load_does_not_bridge_time_gaps(tmp_path):
+    csv_dir = tmp_path / 'csv'; csv_dir.mkdir()
+    onset_dir = tmp_path / 'onsets'; onset_dir.mkdir()
+    dt = 1e-4
+
+    def write_gapped(path, n0, n1, gap, v0, v1):
+        t0 = np.arange(n0) * dt
+        t1 = t0[-1] + gap + np.arange(n1) * dt
+        t = np.r_[t0, t1]
+        vals = np.r_[np.full(n0, v0), np.full(n1, v1)]
+        pd.DataFrame({'Time': t, **{c: vals for c in CH}}).to_csv(path, index=False)
+
+    for mode in 'LM':
+        # F0: 7500 rows in [0.5, 1.25) + 0.5s gap + 7500 rows in [1.75, 2.50) -> 7 + 7 = 14 windows (not 15)
+        write_gapped(csv_dir / f'F0{mode}.csv', 12500, 7500, 0.5, 1.0, 100.0)
+        # F1 with onset=0.0: post (t >= 0.2) has 7500 rows + 0.5s gap + 7500 rows -> 7 + 7 = 14 windows
+        write_gapped(csv_dir / f'F1{mode}.csv', 9500, 7500, 0.5, 2.0, 200.0)
+        pd.DataFrame([{'Time': 0.0}]).to_csv(onset_dir / f'F1{mode}.csv', index=False)
+
+    orig_csv, orig_onset, orig_recs = e_b.CSV, e_b.ONSET, e_b.RECS
+    try:
+        e_b.CSV, e_b.ONSET, e_b.RECS = csv_dir, onset_dir, [0, 1]
+        data = e_b.load()
+    finally:
+        e_b.CSV, e_b.ONSET, e_b.RECS = orig_csv, orig_onset, orig_recs
+
+    mean_ipv_idx = e_b.NAMES.index('mean_Ipv')
+    for mode in 'LM':
+        f0_pre = data[mode][0]['pre']
+        assert len(f0_pre) == 14
+        assert set(np.round(f0_pre[:, mean_ipv_idx], 6)) == {1.0, 100.0}
+        f1_post = data[mode][1]['post']
+        assert len(f1_post) == 14
+        assert set(np.round(f1_post[:, mean_ipv_idx], 6)) == {2.0, 200.0}

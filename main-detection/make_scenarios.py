@@ -48,7 +48,7 @@ def main(output=None):
             pieces.append(('healthy_start', 0.0, t - ONSET_GUARD))
         for scenario, start, crop_end in pieces:
             end = times[-1] if crop_end is None else crop_end
-            if end - start < 1.0:
+            if start < 0 or end - start < 1.0:
                 continue
             crop_start = round(start, 6)
             first_time = times[np.searchsorted(times, crop_start)]

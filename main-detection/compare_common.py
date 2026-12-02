@@ -1,19 +1,21 @@
 """Score saved predictions on windows all three detectors can decide after 3 s.
 
 Run python compare_common.py from main-detection. Outputs are written alongside
-the monitoring-from-start results in outputs/mmd_no_warmup/comparison/, with a common_ prefix.
-Event delay is measured to the centre of the third confirming window from the
-later of the estimated onset and the common comparison start. The onset guard
-band applies only to window metrics. Scenario early_le_2s pools the three early cuts.
+the monitoring-from-start results in outputs/mmd_no_warmup/comparison/, with a
+common_ prefix. Event delay is measured to the centre of the third confirming
+window (with first_flag_delay_s to the first confirming window) from the later
+of the estimated onset and the common comparison start, rejecting pre-onset
+false alarms that remain latched across the onset. The onset guard band applies
+only to window metrics. Scenario early_le_2s pools the three early cuts.
 """
 
 import numpy as np
 import pandas as pd
 
 import compare
+from compare import WINDOW_STRIDE, confirmations, straddles_pre_onset_alarm
 
 START = 3.0
-WINDOW_STRIDE = 200
 WINDOW_KEYS = ['direction', 'seed', 'piece', 'right_sample_index']
 SUMMARY_KEYS = ['direction', 'scenario', 'model']
 
@@ -36,38 +38,57 @@ def early_pool(frame):
     return pd.concat([frame, early], ignore_index=True)
 
 
-def confirmations(mask, right_indices):
-    """Indices of confirming windows, resetting runs across sample-index gaps."""
-    confirmed = mask.copy()
-    for lag in range(1, compare.K):
-        confirmed[lag:] &= mask[:-lag] & (right_indices[lag:] - right_indices[:-lag] == lag * WINDOW_STRIDE)
-    confirmed[:compare.K - 1] = False
-    return np.flatnonzero(confirmed)
-
-
 def common_events(common):
     rows = []
     for keys, part in common.groupby(['model', 'direction', 'seed', 'scenario', 'piece'], sort=False):
         model, direction, seed, scenario, piece = keys
-        time = part.time_since_start.to_numpy()
-        right = part.right_sample_index.to_numpy()
+        if not part.right_sample_index.is_monotonic_increasing:
+            part = part.sort_values('right_sample_index')
+        time = part.time_since_start.to_numpy(dtype=float)
+        right = part.right_sample_index.to_numpy(dtype=np.int64)
         predicted_fault = part.pred.to_numpy(dtype=bool)
         onset = part.onset_since_start.iloc[0]
-        normal = np.ones(len(time), dtype=bool) if np.isnan(onset) else time < onset
+        healthy = bool(np.isnan(onset))
+        ref = START if healthy else max(START, float(onset))
+        normal = np.ones(len(time), dtype=bool) if healthy else time < onset
         fault = ~normal
         fault_alarms = confirmations(fault & predicted_fault, right)
         normal_alarms = confirmations(normal & predicted_fault, right)
         can_detect = confirmations(fault, right).size > 0
         can_false_alarm = confirmations(normal, right).size > 0
+        straddled = bool(
+            fault_alarms.size
+            and straddles_pre_onset_alarm(int(fault_alarms[0]), normal, predicted_fault, right)
+        )
+        detected = bool(fault_alarms.size and not straddled) if can_detect else None
+        false_alarm = bool(normal_alarms.size) if can_false_alarm else None
+        clean_detected = bool(detected and not bool(normal_alarms.size)) if can_detect else None
+        confirm_delay = float(time[fault_alarms[0]] - ref) if detected else np.nan
+        first_flag_delay = float(time[fault_alarms[0] - (compare.K - 1)] - ref) if detected else np.nan
         rows.append(dict(
-            model=model, direction=direction, seed=seed, scenario=scenario, piece=piece,
-            recording=part.recording.iloc[0], n_windows=len(time),
-            detected=bool(fault_alarms.size) if can_detect else None,
-            false_alarm=bool(normal_alarms.size) if can_false_alarm else None,
-            confirmation_delay_s=time[fault_alarms[0]] - max(START, onset) if fault_alarms.size else np.nan,
+            model=model,
+            direction=direction,
+            seed=seed,
+            scenario=scenario,
+            piece=piece,
+            recording=part.recording.iloc[0],
+            n_windows=len(time),
+            detected=detected,
+            straddled_false_alarm=straddled if can_detect else None,
+            false_alarm=false_alarm,
+            clean_detected=clean_detected,
+            confirmation_delay_s=confirm_delay,
+            first_flag_delay_s=first_flag_delay,
         ))
     events = pd.DataFrame(rows)
-    return events.astype({'detected': 'boolean', 'false_alarm': 'boolean'})
+    if events.empty:
+        return events
+    return events.astype({
+        'detected': 'boolean',
+        'straddled_false_alarm': 'boolean',
+        'false_alarm': 'boolean',
+        'clean_detected': 'boolean',
+    })
 
 
 def coverage(frame):
@@ -89,12 +110,19 @@ def main():
 
     availability = coverage(early_pool(predictions)).add_prefix('input_').join(coverage(common).add_prefix('common_'))
     availability = availability.fillna(0).astype(int)
-    windows = compare.window_metrics(common).groupby(SUMMARY_KEYS)[['f1', 'precision', 'recall', 'false_alarm']].mean()
+    windows = compare.window_metrics(common).groupby(SUMMARY_KEYS)[
+        ['f1', 'precision', 'recall', 'recall_decided', 'false_alarm', 'false_alarm_decided', 'decision_coverage']
+    ].mean()
     events = common_events(common)
     event_summary = events.groupby(SUMMARY_KEYS).agg(
-        eligible_fault_runs=('detected', 'count'), detected_fraction=('detected', 'mean'),
+        eligible_fault_runs=('detected', 'count'),
+        detected_fraction=('detected', 'mean'),
+        clean_detected_fraction=('clean_detected', 'mean'),
+        straddled_false_alarm_fraction=('straddled_false_alarm', 'mean'),
         median_confirmation_delay_s=('confirmation_delay_s', 'median'),
-        eligible_normal_runs=('false_alarm', 'count'), false_alarm_fraction=('false_alarm', 'mean'),
+        median_first_flag_delay_s=('first_flag_delay_s', 'median'),
+        eligible_normal_runs=('false_alarm', 'count'),
+        false_alarm_fraction=('false_alarm', 'mean'),
     )
     event_summary['missed_fraction'] = 1 - event_summary.detected_fraction
 

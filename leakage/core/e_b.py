@@ -13,8 +13,8 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import balanced_accuracy_score, roc_auc_score
 
 ROOT = Path(__file__).resolve().parents[2]  # anomaly-detection/
-CSV = ROOT / "CSV_Files"
-ONSET = ROOT / "output/mmd_onset/gpvs_13ch/onsets"
+CSV = ROOT / "data" / "CSV_Files"
+ONSET = ROOT / "outputs/mmd_onset/gpvs_13ch_no_warmup/onsets"
 OUT = ROOT / "leakage/results"
 
 CH = ["Ipv", "Vpv", "Vdc", "ia", "ib", "ic", "va", "vb", "vc", "Iabc", "If", "Vabc", "Vf"]
@@ -38,6 +38,15 @@ def feats(x):
                       np.sqrt((x[:, :, AC] ** 2).mean(1))])
 
 
+def _feats_segmented(x, seg_id, mask):
+    if not mask.any():
+        return np.empty((0, len(NAMES)))
+    x_sel, s_sel = x[mask], seg_id[mask]
+    blocks = [feats(x_sel[s_sel == s]) for s in np.unique(s_sel)]
+    blocks = [b for b in blocks if len(b)]
+    return np.vstack(blocks) if blocks else np.empty((0, len(NAMES)))
+
+
 def load():
     data = {}
     for mode in "LM":
@@ -46,15 +55,19 @@ def load():
             rec = f"F{k}{mode}"
             d = pd.read_csv(CSV / f"{rec}.csv")
             t, x = d.Time.values, d[CH].values
-            if (np.diff(t) > 5e-4).any():
+            dt = np.diff(t)
+            med_dt = float(np.median(dt)) if len(dt) else 0.0
+            gaps = dt > 5.0 * med_dt if med_dt > 0 else np.zeros(len(dt), dtype=bool)
+            if gaps.any():
                 print(f"WARN {rec}: time gap", file=sys.stderr)
+            seg_id = np.r_[0, np.cumsum(gaps)] if len(t) else np.empty(0, dtype=int)
             if k == 0:
                 on, hi = None, F0_END
             else:
                 on = pd.read_csv(ONSET / f"{rec}.csv").Time.iloc[0]
                 hi = on - PRE_BUF
-            pre = feats(x[(t >= WARMUP) & (t < hi)])
-            post = feats(x[(t >= on + POST_BUF)]) if on else np.empty((0, len(NAMES)))
+            pre = _feats_segmented(x, seg_id, (t >= WARMUP) & (t < hi))
+            post = _feats_segmented(x, seg_id, t >= on + POST_BUF) if on is not None else np.empty((0, len(NAMES)))
             data[mode][k] = dict(pre=pre, post=post, onset=on)
     return data
 

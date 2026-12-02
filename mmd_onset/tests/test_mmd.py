@@ -178,3 +178,80 @@ def test_all_zero_profile_selects_nothing():
 def test_peak_separation_keeps_the_higher_of_close_survivors():
     peaks, _ = separate(np.array([10, 13, 30]), np.array([9., 8., 7.]), np.array([5., 4., 3.]), 5)
     assert list(peaks) == [10, 30]
+
+
+def _recording_from_zero(name='F0L', *, seconds=12., fs=1000., transient_end=None, seed=2043):
+    """1 kHz synthetic record starting at t=0 (warmup_seconds=0), optional PMU flat-line transient."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * fs)
+    time = np.arange(n) / fs
+    base = {'Ipv': 2., 'Vpv': 90., 'Vdc': 300., 'Iabc': 2., 'If': 50., 'Vabc': 100., 'Vf': 50.}
+    values = {}
+    for channel in CHANNELS:
+        if channel in base:
+            signal = base[channel] + .015 * rng.normal(size=n)
+        else:
+            phase = {'a': 0., 'b': -2 * np.pi / 3, 'c': 2 * np.pi / 3}[channel[-1]]
+            amplitude = 2. if channel[0] == 'i' else 100.
+            signal = amplitude * np.sin(2 * np.pi * 50 * time + phase) + .015 * rng.normal(size=n)
+        if transient_end is not None and channel in {'Vabc', 'Vf', 'Iabc'}:
+            signal = np.where(time < transient_end, 0.0, signal)
+        values[channel] = signal
+    return Recording(name, pd.DataFrame(values), time, time.copy(),
+                     np.arange(n), np.zeros(n, dtype=int), 1. / fs)
+
+
+@pytest.fixture(scope='module')
+def startup_transient_models():
+    cfg = config()
+    cfg['warmup_seconds'] = 0.0
+    cfg['onset']['search_start_seconds'] = 0.5
+    cfg['joint_confirmation']['contexts_seconds'] = [0.2, 0.5, 1.0]
+    clean = _recording_from_zero('F0L', transient_end=None, seed=2043)
+    dirty = _recording_from_zero('F0L', transient_end=0.20, seed=2043)
+    m_clean = fit(clean, cfg)
+    m_clean.ensure_joint()
+    m_dirty = fit(dirty, cfg)
+    m_dirty.ensure_joint()
+    return cfg, m_clean, m_dirty
+
+
+def test_startup_transient_does_not_contaminate_short_reference_max(startup_transient_models):
+    cfg, m_clean, m_dirty = startup_transient_models
+    for ch in ('Vabc', 'Vf', 'Iabc'):
+        short_ratio = m_dirty.short_reference_max[ch] / m_clean.short_reference_max[ch]
+        assert np.all(short_ratio < 1.2), f'{ch} short_reference_max inflated: {short_ratio}'
+    frames = m_dirty.reference_extract[0]
+    in_window = frames.split_elapsed.to_numpy(float) >= cfg['onset']['search_start_seconds']
+    cols = m_dirty.reference_columns
+    for j, ctx in enumerate(cfg['onset']['short_contexts_seconds']):
+        mask = in_window & cols[f'short_valid__{ctx:g}s'].astype(bool)
+        expected = cols[f'short_Vabc__mmd__{ctx:g}s'][mask].max()
+        assert np.isclose(m_dirty.short_reference_max['Vabc'][j], expected)
+
+
+def test_startup_transient_does_not_contaminate_long_reference_max(startup_transient_models):
+    cfg, m_clean, m_dirty = startup_transient_models
+    for ch in ('Vabc', 'Vf', 'Iabc'):
+        long_02_ratio = m_dirty.reference_max[ch][0] / m_clean.reference_max[ch][0]
+        assert long_02_ratio < 1.2, f'{ch} 0.2s reference_max inflated: {long_02_ratio}'
+    frames = m_dirty.reference_extract[0]
+    in_window = frames.split_elapsed.to_numpy(float) >= cfg['onset']['search_start_seconds']
+    cols = m_dirty.reference_columns
+    for j, ctx in enumerate(cfg['contexts_seconds']):
+        mask = in_window & cols[f'valid__{ctx:g}s'].astype(bool)
+        expected = cols[f'Vabc__mmd__{ctx:g}s'][mask].max()
+        assert np.isclose(m_dirty.reference_max['Vabc'][j], expected)
+
+
+def test_startup_transient_does_not_contaminate_joint_reference_max(startup_transient_models):
+    cfg, m_clean, m_dirty = startup_transient_models
+    joint_02_ratio = m_dirty.joint_model.reference_max[0] / m_clean.joint_model.reference_max[0]
+    assert joint_02_ratio < 1.2, f'joint 0.2s reference_max inflated: {joint_02_ratio}'
+    frames = m_dirty.reference_extract[0]
+    in_window = frames.split_elapsed.to_numpy(float) >= cfg['onset']['search_start_seconds']
+    cols = m_dirty.reference_columns
+    for j, ctx in enumerate(cfg['joint_confirmation']['contexts_seconds']):
+        mask = in_window & cols[f'joint_valid__{ctx:g}s'].astype(bool)
+        expected = cols[f'joint_mmd__{ctx:g}s'][mask].max()
+        assert np.isclose(m_dirty.joint_model.reference_max[j], expected)

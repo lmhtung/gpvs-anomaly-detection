@@ -142,11 +142,16 @@ def main():
     ap.add_argument('--directions', nargs='+', default=['L', 'M'], choices=['L', 'M'], help='source modes')
     ap.add_argument('--seeds', nargs='+', type=int)
     ap.add_argument('--output-dir', type=Path)
+    ap.add_argument('--device', choices=['cpu', 'cuda'], default=None, help='override config train.device')
     args = ap.parse_args()
     cfg = load_config()
     if args.output_dir is not None:
         cfg['output_dir'] = str(args.output_dir.resolve())
-    device = torch.device(cfg['train']['device'] if torch.cuda.is_available() else 'cpu')
+    requested = args.device or cfg['train']['device']
+    if requested == 'cuda' and not torch.cuda.is_available():
+        print('WARNING: CUDA requested but not available; falling back to cpu', flush=True)
+        requested = 'cpu'
+    device = torch.device(requested)
     for source in args.directions:
         direction = f'{source}_to_{other(source)}'
         t0 = time.time()

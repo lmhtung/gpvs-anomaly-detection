@@ -7,8 +7,8 @@ import numpy as np
 import pandas as pd
 
 from binary_delta import (
-    BASE_LEN, DEVICE, GUARD, ONSETS, OUT, RAW, SCENARIOS, SEEDS, WARMUP, WIN,
-    read, read_onsets, reference_rows, source_training_data, waveform_windows,
+    BASE_LEN, GUARD, ONSETS, OUT, RAW, SCENARIOS, SEEDS, WARMUP, WIN,
+    read, read_onsets, reference_rows, resolve_device, source_training_data, waveform_windows,
 )
 from repo_cnn import fit, predict_proba
 
@@ -64,7 +64,9 @@ def main():
     parser.add_argument('--direction', choices=DIRECTIONS, nargs='+', default=DIRECTIONS)
     parser.add_argument('--seeds', type=int, nargs='+', default=SEEDS)
     parser.add_argument('--healthy-seconds', type=float, default=1.0)
+    parser.add_argument('--device', choices=('cpu', 'cuda'), default=None)
     args = parser.parse_args()
+    device = resolve_device(args.device)
     if not np.isfinite(args.healthy_seconds) or args.healthy_seconds < WINDOW_SECONDS:
         parser.error('--healthy-seconds must be at least 0.02')
     if not args.raw_dir.is_dir():
@@ -86,12 +88,12 @@ def main():
         x_train, train = source_training_data(source, onset, args.raw_dir)
         for seed in args.seeds:
             print(f'{direction} seed={seed}: fitting Hoque (Delta) on mode {source}', flush=True)
-            model, mu, sd, classes = fit(x_train, train.label.to_numpy(), seed, DEVICE)
+            model, mu, sd, classes = fit(x_train, train.label.to_numpy(), seed, device)
             if list(classes) != [0, 1]:
                 raise ValueError(f'Expected healthy and fault classes in source mode {source}')
             predictions, metrics = [], []
             for meta, healthy, delta in probes:
-                prob = predict_proba(model, mu, sd, delta, DEVICE)[:, 1]
+                prob = predict_proba(model, mu, sd, delta, device)[:, 1]
                 flagged = prob >= 0.5
                 count = int(flagged.sum())
                 predictions.append(healthy.assign(**meta, label=0, p_fault=prob, predicted=flagged.astype(int)))
